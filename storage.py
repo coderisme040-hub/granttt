@@ -1,7 +1,7 @@
-"""SQLite storage for the bot's music player.
+"""SQLite storage for the bot: the music player and the !tellpub / !tellpvt messages.
 
 Keeps the saved songs plus a few settings (delay between lines, channels where
-music mode is on). Only uses Python's built-in sqlite3, so nothing new to install.
+music mode is on), and the messages waiting to be delivered. Only uses Python's built-in sqlite3, so nothing new to install.
 
 The database file is music.db next to this file. To keep it somewhere else, set
 the MUSIC_DB_PATH environment variable (for example to a Render persistent disk).
@@ -29,6 +29,15 @@ class MusicStore:
                     num        INTEGER PRIMARY KEY,
                     title      TEXT NOT NULL,
                     lines      TEXT NOT NULL,      -- JSON list of lines
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS tells (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    nick       TEXT NOT NULL,      -- lowercase, used for matching
+                    display    TEXT NOT NULL,      -- nick as typed
+                    kind       TEXT NOT NULL,      -- 'pub' (in the channel) or 'pvt' (by PM)
+                    message    TEXT NOT NULL,
+                    sender     TEXT NOT NULL,      -- admin who created it
                     created_at REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS settings (
@@ -105,3 +114,58 @@ class MusicStore:
 
     def set_channels(self, channels):
         self._set_setting("music_channels", json.dumps(sorted(channels)))
+
+    # -- tell messages (!tellpub / !tellpvt) ------------------------------------
+
+    TELL_MAX_AGE = 30 * 24 * 3600   # undelivered messages are dropped after 30 days
+
+    def add_tell(self, nick, kind, message, sender):
+        """Save a message for someone. Returns its id."""
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO tells (nick, display, kind, message, sender, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (nick.lower(), nick, kind, message, sender, time.time()),
+            )
+            self._db.commit()
+            return cur.lastrowid
+
+    def tell_nicks(self):
+        """Lowercase nicks that have something waiting (also drops very old messages)."""
+        with self._lock:
+            self._db.execute("DELETE FROM tells WHERE created_at < ?", (time.time() - self.TELL_MAX_AGE,))
+            self._db.commit()
+            return {r[0] for r in self._db.execute("SELECT DISTINCT nick FROM tells")}
+
+    def take_tells(self, nick, kinds=("pub", "pvt")):
+        """Return and delete the waiting messages for a nick: [(id, kind, message, sender), ...]."""
+        marks = ",".join("?" * len(kinds))
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT id, kind, message, sender FROM tells WHERE nick = ? AND kind IN ({marks}) ORDER BY id",
+                (nick.lower(), *kinds),
+            ).fetchall()
+            if rows:
+                self._db.executemany("DELETE FROM tells WHERE id = ?", [(r[0],) for r in rows])
+                self._db.commit()
+        return rows
+
+    def list_tells(self):
+        """[(id, kind, display, message, created_at), ...] oldest first."""
+        with self._lock:
+            return self._db.execute(
+                "SELECT id, kind, display, message, created_at FROM tells ORDER BY id"
+            ).fetchall()
+
+    def delete_tell(self, tell_id):
+        with self._lock:
+            cur = self._db.execute("DELETE FROM tells WHERE id = ?", (int(tell_id),))
+            self._db.commit()
+            return cur.rowcount > 0
+
+    def delete_tells_for(self, nick):
+        """Delete everything waiting for a nick. Returns how many were removed."""
+        with self._lock:
+            cur = self._db.execute("DELETE FROM tells WHERE nick = ?", (nick.lower(),))
+            self._db.commit()
+            return cur.rowcount
