@@ -18,6 +18,10 @@ from storage import MusicStore
 # Set IRC_XLR8_PASSWORD on Render. Until you do, !xlr8getadm stays disabled.
 XLR8_PASSWORD = os.environ.get("IRC_XLR8_PASSWORD", "CHANGE_THIS_PASSWORD")
 
+# Sent as a NOTICE to the person right before a !tellpub / !tellpvt message is delivered
+TELL_NOTICE = "✧･ﾟ: 💬 𝘼𝙪𝙩𝙤𝙢𝙖𝙩𝙚𝙙 𝙈𝙚𝙨𝙨𝙖𝙜𝙚 𝙄𝙣𝙘𝙤𝙢𝙞𝙣𝙜"
+TELL_GAP = 1.0   # seconds between the notice and the message (and between several messages)
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -37,12 +41,19 @@ def _match_mask(hostmask, pattern):
     return re.match(regex, hostmask or "", re.IGNORECASE) is not None
 
 
-def _split_message(text, limit=420):
-    """Split long text into IRC-safe chunks."""
+def _split_message(text, limit=400):
+    """Split text into chunks of at most `limit` bytes (UTF-8), never cutting a character in half."""
     text = text.replace("\r", " ").replace("\n", " ")
-    while text:
-        yield text[:limit]
-        text = text[limit:]
+    chunk, size = [], 0
+    for ch in text:
+        width = len(ch.encode("utf-8"))
+        if size + width > limit:
+            yield "".join(chunk)
+            chunk, size = [], 0
+        chunk.append(ch)
+        size += width
+    if chunk:
+        yield "".join(chunk)
 
 
 def _chunk_text(text, limit=380):
@@ -78,6 +89,7 @@ HELP_LINES = [
     "Channels: !join #chan | !call #chan | !part / !leave [#chan] (silent) | !say [#chan] message | .pm or .passmsg <#chan|nick> <message> | !raw TOPIC|MODE|KICK|NOTICE ...",
     "Persona: !switchme / !switch | Logs: !logpub / !logpm / !clearlogs | Security: !onlyme on|off | !xlr8getadm <password> (PM only) | !resetall (music + lockdown settings)",
     "Music: !musicmodeon|off #chan | !addmusic <num> <title> ^^line++line++line^^ (may span several messages, !cancel aborts) | !playmusic <num> #chan (once) | !playmusicone <num> #chan (repeat that song) | !playmusicloop <num> #chan (that song, then the rest of the list) | !playmusicrdm #chan (all songs, random) | !stopmusic [#chan] | !pause / !resume [#chan] | !musiclist | !review <num> | !delmusic <num> | !mrate <sec>",
+    "Tell: !tellpub <nick> <message> (notice, then the message in the channel where they next speak or join) | !tellpvt <nick> <message> (notice, then by PM) | !tells (pending) | !deltell <id or nick>",
     "Prefix can be ! or .",
 ]
 
@@ -86,7 +98,8 @@ class IgrisBot(irc.bot.SingleServerIRCBot):
     LOG_LIMIT = 5000  # safety cap per log so memory can never grow forever
 
     OLD_COMMANDS = {"join", "part", "say", "raw", "switchme", "switch", "logpub", "logpm", "clearlogs"}
-    NEW_COMMANDS = {"leave", "call", "passmsg", "pm", "onlyme", "xlr8cmd", "resetall"}
+    NEW_COMMANDS = {"leave", "call", "passmsg", "pm", "onlyme", "xlr8cmd", "resetall",
+                    "tellpub", "tellpvt", "tells", "deltell"}
     MUSIC_COMMANDS = {
         "musicmodeon", "musicmodeoff", "addmusic", "playmusic", "playmusicone", "playmusicloop",
         "playmusicrdm", "stopmusic", "pause", "resume", "musiclist", "review", "delmusic", "mrate",
@@ -149,6 +162,10 @@ class IgrisBot(irc.bot.SingleServerIRCBot):
         self._music_ids = itertools.count(1)
         self._collecting = {}                             # !addmusic waiting for more messages
 
+        # --- !tellpub / !tellpvt messages waiting for someone to speak or join ---
+        self.store = self.music
+        self._tell_nicks = self.store.tell_nicks()        # lowercase nicks with something waiting
+
     # -----------------------------------------------------------------------
     # Original features from bot 1 (unchanged)
     # -----------------------------------------------------------------------
@@ -178,6 +195,9 @@ class IgrisBot(irc.bot.SingleServerIRCBot):
         msg = e.arguments[0].strip()
 
         print(f"--> PM from {nick}: {msg}")
+
+        # Someone who messages the bot is active: deliver their waiting !tellpvt messages
+        self._deliver_tells(nick)
 
         # A song being added over several messages (!addmusic ... *) takes them first
         if self._collect_addmusic(e, msg, reply_to=nick):
@@ -231,12 +251,21 @@ class IgrisBot(irc.bot.SingleServerIRCBot):
         msg = e.arguments[0].strip()
         channel = e.target
 
+        # Someone who speaks is active: deliver their waiting !tellpub / !tellpvt messages
+        self._deliver_tells(nick, channel)
+
         if self._collect_addmusic(e, msg, reply_to=channel):
             return
 
         self._log_for_persona(nick, channel, msg, is_channel=True)
 
         self._try_admin_command(c, e, msg, reply_to=channel)
+
+    def on_join(self, c, e):
+        """Someone joined a channel: that counts as being active too."""
+        nick = e.source.nick
+        if nick.lower() != c.get_nickname().lower():
+            self._deliver_tells(nick, e.target)
 
     # -- sending helpers ----------------------------------------------------
 
@@ -428,6 +457,45 @@ class IgrisBot(irc.bot.SingleServerIRCBot):
             self._say(sub[0], sub[1].strip())
             ack(f"Sent to {sub[0]}.")
 
+        elif cmd in ("tellpub", "tellpvt"):
+            sub = arg.split(None, 1)
+            if len(sub) < 2 or not sub[1].strip() or sub[0].startswith("#"):
+                ack(f"Usage: !{cmd} <username> <message>")
+                return
+            target, text = sub[0], sub[1].strip()[:1000]
+            kind = "pub" if cmd == "tellpub" else "pvt"
+            tid = self.store.add_tell(target, kind, text, nick)
+            self._tell_nicks.add(target.lower())
+            if kind == "pub":
+                when = "in the channel where they next speak or join"
+            else:
+                when = "by private message when they next speak, join or message me"
+            ack(f"Saved #{tid} for {target}: it will be delivered {when}.")
+
+        elif cmd == "tells":
+            rows = self.store.list_tells()
+            if not rows:
+                ack("No pending tell messages.")
+                return
+            lines = [
+                f"#{tid} {kind} -> {who}: {text[:60]}{'...' if len(text) > 60 else ''}"
+                for tid, kind, who, text, _ in rows
+            ]
+            self._send_lines_slowly(nick, f"--- Pending tell messages ({len(rows)}) ---", lines)
+
+        elif cmd == "deltell":
+            word = arg.split()[0] if arg.split() else ""
+            if not word:
+                ack("Usage: !deltell <id or username>")
+                return
+            if word.lstrip("#").isdigit():
+                done = self.store.delete_tell(int(word.lstrip("#")))
+                ack(f"Removed #{word.lstrip('#')}." if done else f"No pending message #{word.lstrip('#')}.")
+            else:
+                count = self.store.delete_tells_for(word)
+                ack(f"Removed {count} pending message(s) for {word}." if count else f"Nothing pending for {word}.")
+            self._tell_nicks = self.store.tell_nicks()
+
         elif cmd == "onlyme":
             val = _parse_onoff(arg)
             if val is None or arg.strip().startswith("#"):
@@ -448,7 +516,7 @@ class IgrisBot(irc.bot.SingleServerIRCBot):
             self.music_rate = 2.0
             self.music.set_rate(2.0)
             ack("Reset to defaults: lockdown off, music mode off everywhere, line delay 2s. "
-                "Admins, logs and saved songs were kept.")
+                "Admins, logs, saved songs and pending tell messages were kept.")
 
     def _xlr8getadm(self, source, password):
         """Add the sender to the admin list for this session if the password is right."""
@@ -457,6 +525,31 @@ class IgrisBot(irc.bot.SingleServerIRCBot):
         if hmac.compare_digest(password.encode("utf-8"), XLR8_PASSWORD.encode("utf-8")):
             self.session_admins.add((source.nick.lower(), f"{source.user}@{source.host}".lower()))
             self._say(source.nick, "Authorized. You are an admin for this session.")
+
+    def _deliver_tells(self, nick, channel=None):
+        """NOTICE the person, then deliver what was left for them.
+        !tellpub goes to the channel they are active in; !tellpvt goes by private message."""
+        if nick.lower() not in self._tell_nicks:
+            return
+        kinds = ("pub", "pvt") if channel else ("pvt",)
+        rows = self.store.take_tells(nick, kinds)
+        self._tell_nicks = self.store.tell_nicks()
+        if not rows:
+            return
+        try:
+            self.connection.notice(nick, TELL_NOTICE)
+        except Exception as ex:
+            print(f"[!] Could not send the notice to {nick}: {ex}")
+        for i, (tid, kind, message, sender) in enumerate(rows, start=1):
+            target = channel if kind == "pub" else nick
+            where = target if kind == "pub" else "private message"
+            self.reactor.scheduler.execute_after(
+                TELL_GAP * i,
+                lambda t=target, m=message, s=sender, n=nick, w=where, i=tid: (
+                    self._say(t, m),
+                    self._say(s, f"Delivered #{i} to {n} ({w})."),
+                ),
+            )
 
     # -----------------------------------------------------------------------
     # Music player (admin only). Songs are stored in SQLite by storage.py.
